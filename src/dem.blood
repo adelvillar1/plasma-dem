@@ -1,0 +1,496 @@
+/// dem — pure digital-elevation-model math on caller-supplied terrain tiles:
+/// Mapzen terrarium decoding, nearest-pixel elevation-set sampling, tile
+/// coverage selection, azimuth ray-marched horizon profiles, and
+/// profile-to-curtain mesh geometry.
+///
+/// No `needs` services, no I/O, no network, no traps on missing tiles or
+/// degenerate inputs: tile sources are data supplied by the caller (the
+/// separate `tiles` adapter library fetches and caches PNG tiles), and every
+/// fallible operation returns a typed `Error`. Domain semantics mirror the
+/// reference `skiesabove/server/terrain.mjs` (`computeHorizon`, terrarium
+/// decoding, Web Mercator sampling) and `skiesabove/src/horizon.ts`
+/// (`buildHorizonMesh`).
+namespace dem
+
+/// Offset subtracted from the terrarium RGB integer packing (32768 m), so
+/// stored values cover -32768 m to +32767.99609375 m.
+pub const TERRARIUM_OFFSET_M: f64 = 32768.0
+
+/// Ceiling on a decoded image axis (2^26 pixels) so `w * h * 4` cannot
+/// overflow `u64` while validating caller-constructed `png.Image` values.
+const MAX_IMAGE_DIM: u64 = 67_108_864
+
+/// Largest `azimuth_count` accepted by `horizon_profile*` (sanity ceiling on
+/// profile allocation; the reference uses 720 by default).
+pub const MAX_AZIMUTHS: u64 = 1_000_000
+
+/// Reference maximum elevation-angle clamp for the horizon curtain mesh, in
+/// degrees (matching `35 * Math.PI / 180` in `horizon.ts`).
+pub const MESH_MAX_ANGLE_DEG: f64 = 35.0
+
+/// Reference curtain bottom height, in metres below the local horizontal
+/// plane (the `-20` in `horizon.ts`).
+pub const MESH_BOTTOM_M: f64 = -20.0
+
+/// Reference curtain minimum top height, in metres (`max(-8, ...)`).
+pub const MESH_MIN_TOP_M: f64 = -8.0
+
+/// Typed failures raised by dem operations. No panics and no untyped traps on
+/// malformed data, degenerate parameters, or missing tiles.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A PNG image has zero or oversized dimensions (`w` or `h` is 0 or
+    /// exceeds the 2^26 axis ceiling).
+    InvalidDimensions { w: u64, h: u64 }
+    /// `png.Image.rgba` length is not `w * h * 4`.
+    RgbaLengthMismatch { got: u64, want: u64 }
+    /// `png.decode` rejected the byte stream; the specific PNG failure is
+    /// collapsed to this variant.
+    PngDecodeFailed
+    /// `horizon_profile*` received an elevation set with no tiles. A non-empty
+    /// set may still miss individual tiles; those samples are skipped.
+    EmptyTileSet
+    /// Observer latitude/longitude is NaN, infinite, or latitude is outside
+    /// `-90..=90`.
+    InvalidObserver
+    /// `radius_m` is NaN, infinite, or not greater than zero.
+    InvalidRadius
+    /// `eye_height_m` is NaN, infinite, or negative.
+    InvalidEyeHeight
+    /// `azimuth_count` is zero. Counts above `MAX_AZIMUTHS` fail
+    /// `ProfileTooLarge`.
+    InvalidAzimuthCount
+    /// `HorizonOpts.start_floor_m` or `step_fraction` is non-positive or
+    /// non-finite (only reachable through `horizon_profile_opts`).
+    InvalidOptions
+    /// `horizon_mesh` received a profile with no azimuth samples.
+    EmptyProfile
+    /// A profile exceeds the mesh index ceiling or `azimuth_count` exceeds
+    /// `MAX_AZIMUTHS`.
+    ProfileTooLarge
+    /// `horizon_mesh` received a profile containing a NaN or infinite angle.
+    InvalidProfile
+}
+
+/// A decoded terrarium elevation tile: `w` by `h` pixels and row-major
+/// heights in metres as `f32` (the reference stores into a `Float32Array`).
+pub struct TerrariumTile {
+    pub w: u64
+    pub h: u64
+    pub heights: Vec<f32>
+}
+
+/// Decode a `png.Image` (RGBA8, row-major) into terrarium elevations in
+/// metres using the reference formula, computed in `f64` and stored as `f32`:
+///
+/// `elevation_m = (R * 256 + G + B / 256) - 32768`
+///
+/// Alpha is ignored. Fails `.InvalidDimensions` for zero/oversized axes and
+/// `.RgbaLengthMismatch` when `rgba.len() != w * h * 4`.
+pub fn decode_terrarium(img: png.Image) -> TerrariumTile fails { Error } {
+    if img.w == 0 || img.h == 0 || img.w > MAX_IMAGE_DIM || img.h > MAX_IMAGE_DIM {
+        fail .InvalidDimensions { w: img.w, h: img.h }
+    }
+    let pixels = img.w * img.h
+    let want = pixels * 4
+    if img.rgba.len() != want {
+        fail .RgbaLengthMismatch { got: img.rgba.len(), want: want }
+    }
+    let heights = Vec.with_capacity<f32>(pixels)
+    for i in 0..pixels {
+        let at = i * 4
+        let r = img.rgba[at].to_f64()
+        let g = img.rgba[at + 1].to_f64()
+        let b = img.rgba[at + 2].to_f64()
+        let elev = r * 256.0 + g + b / 256.0 - TERRARIUM_OFFSET_M
+        heights.push(elev.to_f32())
+    }
+    TerrariumTile { w: img.w, h: img.h, heights: heights }
+}
+
+/// Convenience: decode a complete PNG file held in memory (`png.decode`)
+/// and then terrarium-decode it. PNG failures collapse to `.PngDecodeFailed`;
+/// image-length failures surface the same `decode_terrarium` errors.
+pub fn decode_terrarium_png(bytes: [u8]) -> TerrariumTile fails { Error } {
+    let img = try { png.decode(bytes)? } catch { _ => fail .PngDecodeFailed }
+    decode_terrarium(img)?
+}
+
+/// Nearest-pixel height lookup at integer pixel `(x_px, y_px)` (row-major).
+/// Returns `.None` when the coordinate is outside the declared dimensions or
+/// the heights buffer is shorter than `w * h` (never traps).
+pub fn TerrariumTile.height_at(t: TerrariumTile, x_px: u64, y_px: u64) -> Option<f32> {
+    if t.w == 0 || t.h == 0 || t.w > MAX_IMAGE_DIM || t.h > MAX_IMAGE_DIM {
+        return .None
+    }
+    if x_px >= t.w || y_px >= t.h {
+        return .None
+    }
+    let idx = y_px * t.w + x_px
+    if idx >= t.heights.len() {
+        return .None
+    }
+    .Some(t.heights[idx])
+}
+
+/// A decoded tile paired with its slippy-map address (`coord.z/x/y`).
+pub struct LocatedTile {
+    pub coord: geodesy.TileCoord
+    pub tile: TerrariumTile
+}
+
+/// A caller-supplied set of located terrarium tiles. Sampling searches the
+/// tiles linearly by `(z, x, y)`; duplicate addresses resolve to the first
+/// matching tile. Tile fetching/caching is out of scope by design.
+pub struct ElevationSet {
+    pub tiles: Vec<LocatedTile>
+}
+
+/// Build an elevation set from located tiles (thin constructor; fields are
+/// public and a struct literal works too).
+pub fn ElevationSet.from_tiles(move tiles: Vec<LocatedTile>) -> ElevationSet {
+    ElevationSet { tiles: tiles }
+}
+
+/// Sample elevation in metres at `(lat_deg, lon_deg)` from the tile at `zoom`.
+///
+/// Mirrors the reference `elevationAt`: reject `|lat| > 85` (`.None`), map the
+/// coordinate with `geodesy.lon_to_tile_x` / `lat_to_tile_y`, find the tile
+/// whose address matches `tile_of`-style floor coordinates, then read the
+/// nearest pixel (`floor(frac * pixels)`, clamped to the last pixel) — no
+/// bilinear interpolation. Missing tiles, mismatched zoom, empty dimensions,
+/// and NaN coordinates return `.None`. Longitude addressing follows geodesy
+/// (wrapped into `[-180, 180)`, with `+180` at the `-180` seam).
+pub fn ElevationSet.sample(s: ElevationSet, lat_deg: f64, lon_deg: f64, zoom: u32) -> Option<f64> {
+    if std.f64.is_nan(lat_deg) || std.f64.is_nan(lon_deg) {
+        return .None
+    }
+    if lat_deg > 85.0 || lat_deg < -85.0 {
+        return .None
+    }
+    let z = if zoom > geodesy.MAX_ZOOM { geodesy.MAX_ZOOM } else { zoom }
+    let fx = geodesy.lon_to_tile_x(lon_deg, z)
+    let fy = geodesy.lat_to_tile_y(lat_deg, z)
+    let tx_f = std.f64.floor(fx)
+    let ty_f = std.f64.floor(fy)
+    if tx_f < 0.0 || ty_f < 0.0 {
+        return .None
+    }
+    let tx = tx_f.to_u32()
+    let ty = ty_f.to_u32()
+    for lt in s.tiles {
+        if lt.coord.z == z && lt.coord.x == tx && lt.coord.y == ty {
+            if lt.tile.w == 0 || lt.tile.h == 0 || lt.tile.w > MAX_IMAGE_DIM || lt.tile.h > MAX_IMAGE_DIM {
+                return .None
+            }
+            let px_f = std.f64.floor((fx - tx.to_f64()) * lt.tile.w.to_f64())
+            let py_f = std.f64.floor((fy - ty.to_f64()) * lt.tile.h.to_f64())
+            let px_raw = if px_f < 0.0 { 0 } else { px_f.to_u64() }
+            let py_raw = if py_f < 0.0 { 0 } else { py_f.to_u64() }
+            let px = if px_raw >= lt.tile.w { lt.tile.w - 1 } else { px_raw }
+            let py = if py_raw >= lt.tile.h { lt.tile.h - 1 } else { py_raw }
+            if lt.tile.height_at(px, py) is .Some(v) {
+                return .Some(v.to_f64())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Clamp an index into `0..=last`.
+priv fn clamp_index(v: u64, last: u64) -> u64 {
+    if v > last { last } else { v }
+}
+
+/// Row-major resample index for the capped `tiles_for` selection:
+/// `floor(k * (total - 1) / denom)` computed in `f64` to avoid `u64` overflow
+/// at extreme zooms; endpoints are preserved (k = 0 -> 0, k = denom -> last).
+priv fn resample_index(k: u64, total: u64, denom: u64) -> u64 {
+    let last = total - 1
+    let idx_f = std.f64.floor(k.to_f64() * last.to_f64() / denom.to_f64())
+    let idx = if idx_f < 0.0 { 0 } else { idx_f.to_u64() }
+    clamp_index(idx, last)
+}
+
+/// Tiles intersecting the flat-earth radius window around `center` at `zoom`,
+/// obtained from `geodesy.bbox_of_radius` and `geodesy.lon_to_tile_x` /
+/// `lat_to_tile_y`. Returns coordinates in row-major order (north-to-south
+/// rows, west-to-east within each row), clamped to the valid `0..2^zoom - 1`
+/// grid.
+///
+/// Cap policy: when the full tile count is at most `max_tiles`, every tile in
+/// the box is returned. When it exceeds `max_tiles`, exactly `max_tiles`
+/// row-major indices evenly spanning the full range are returned
+/// (`floor(k * (total - 1) / (max_tiles - 1))`, so top-left and bottom-right
+/// endpoints are kept; `max_tiles == 1` picks the middle index). This
+/// preserves window coverage without fetching every tile; it differs from the
+/// reference, which requests the whole box with no cap. `max_tiles == 0`
+/// returns an empty vector; NaN view coordinates return empty; zoom clamps to
+/// `geodesy.MAX_ZOOM`; a `max_lon` at `+180` is treated as the last tile
+/// column (geodesy wraps `+180` to the `-180` seam).
+pub fn tiles_for(center: geodesy.LatLon, radius_m: f64, zoom: u32, max_tiles: u64) -> Vec<geodesy.TileCoord> {
+    if std.f64.is_nan(center.lat_deg) || std.f64.is_nan(center.lon_deg) || max_tiles == 0 {
+        return []
+    }
+    let z = if zoom > geodesy.MAX_ZOOM { geodesy.MAX_ZOOM } else { zoom }
+    let n: u64 = 1u64 << z.to_u64()
+    let last = n - 1
+    let b = geodesy.bbox_of_radius(center.lat_deg, center.lon_deg, radius_m)
+    let x0_f = std.f64.floor(geodesy.lon_to_tile_x(b.min_lon, z))
+    let x1_f = if b.max_lon >= 180.0 {
+        last.to_f64()
+    } else {
+        std.f64.floor(geodesy.lon_to_tile_x(b.max_lon, z))
+    }
+    let y0_f = std.f64.floor(geodesy.lat_to_tile_y(b.max_lat, z))
+    let y1_f = std.f64.floor(geodesy.lat_to_tile_y(b.min_lat, z))
+    let x0 = clamp_index(if x0_f < 0.0 { 0 } else { x0_f.to_u64() }, last)
+    let x1 = clamp_index(if x1_f < 0.0 { 0 } else { x1_f.to_u64() }, last)
+    let y0 = clamp_index(if y0_f < 0.0 { 0 } else { y0_f.to_u64() }, last)
+    let y1 = clamp_index(if y1_f < 0.0 { 0 } else { y1_f.to_u64() }, last)
+    if x1 < x0 || y1 < y0 {
+        return []
+    }
+    let nx = x1 - x0 + 1
+    let ny = y1 - y0 + 1
+    let total = nx * ny
+    if total <= max_tiles {
+        let out = Vec.with_capacity<geodesy.TileCoord>(total)
+        for iy in 0..ny {
+            for ix in 0..nx {
+                out.push(geodesy.TileCoord.new(z, (x0 + ix).to_u32(), (y0 + iy).to_u32()))
+            }
+        }
+        return out
+    }
+    let out = Vec.with_capacity<geodesy.TileCoord>(max_tiles)
+    if max_tiles == 1 {
+        let idx = total / 2
+        out.push(geodesy.TileCoord.new(z, (x0 + idx % nx).to_u32(), (y0 + idx / nx).to_u32()))
+        return out
+    }
+    let denom = max_tiles - 1
+    for k in 0..max_tiles {
+        let idx = resample_index(k, total, denom)
+        out.push(geodesy.TileCoord.new(z, (x0 + idx % nx).to_u32(), (y0 + idx / nx).to_u32()))
+    }
+    out
+}
+
+/// Horizon computation options with defaults matching the reference
+/// `computeHorizon` (`n = 720`, `rangeM = 35000`, `zoom = 10`, eye height
+/// `1.7` m, start floor `500` m, geometric step fraction `0.03`).
+@derive(Copy)
+pub struct HorizonOpts {
+    /// Number of azimuth samples evenly spread over `[0, 360)` degrees.
+    pub azimuth_count: u64 = 720
+    /// Maximum march distance in metres.
+    pub range_m: f64 = 35000.0
+    /// Slippy zoom level used for tile addressing and cell-size start logic.
+    pub zoom: u32 = 10
+    /// Height of the eye above the sampled observer ground elevation, metres.
+    pub eye_height_m: f64 = 1.7
+    /// Minimum march start distance in metres (`max(500, 3 * cell_m)`).
+    pub start_floor_m: f64 = 500.0
+    /// Fraction of distance added per step: `step = max(start, d * 0.03)`.
+    pub step_fraction: f64 = 0.03
+}
+
+/// Reference defaults for `HorizonOpts`.
+pub fn HorizonOpts.default() -> HorizonOpts {
+    HorizonOpts {
+        azimuth_count: 720,
+        range_m: 35000.0,
+        zoom: 10,
+        eye_height_m: 1.7,
+        start_floor_m: 500.0,
+        step_fraction: 0.03
+    }
+}
+
+/// A horizon skyline: one maximum elevation angle in degrees per azimuth,
+/// index 0 at north (azimuth 0) and increasing clockwise (`az = i/n * 360`).
+/// Rays with no sampled terrain keep the reference floor of `-90` degrees.
+pub struct HorizonProfile {
+    pub elevations_deg: Vec<f64>
+}
+
+/// Compute a horizon profile using explicit reference-style parameters and
+/// reference defaults for the step schedule.
+///
+/// `observer` is the geographic eye position; `eye_height_m` is added to the
+/// ground elevation sampled at the observer (falling back to 0 m when the
+/// observer tile is missing, as in the reference); `radius_m` is the march
+/// range; `azimuth_count` is the number of evenly spaced azimuths (0 = north,
+/// clockwise); `zoom` addresses the tiles in `tiles`. Fails `.InvalidObserver`,
+/// `.InvalidEyeHeight`, `.InvalidRadius`, `.InvalidAzimuthCount`,
+/// `.EmptyTileSet`, or `.ProfileTooLarge`.
+pub fn horizon_profile(observer: geodesy.LatLon, eye_height_m: f64, radius_m: f64, azimuth_count: u64, zoom: u32, tiles: ElevationSet) -> HorizonProfile fails { Error } {
+    let base = HorizonOpts.default()
+    let opts = HorizonOpts {
+        azimuth_count: azimuth_count,
+        range_m: radius_m,
+        zoom: zoom,
+        eye_height_m: eye_height_m,
+        start_floor_m: base.start_floor_m,
+        step_fraction: base.step_fraction
+    }
+    horizon_profile_opts(observer, tiles, opts)?
+}
+
+/// Compute a horizon profile from a full `HorizonOpts`.
+///
+/// For each azimuth `i` in `0..azimuth_count`, `az = i / n * 2*pi` (0 = north,
+/// clockwise; north is `+lat`, east is `+lon`), start at
+/// `start_m = max(start_floor_m, 3 * cell_m)` with
+/// `cell_m = 156543.03392 * cos(lat) / 2^zoom`, and march with
+/// `d += max(start_m, d * step_fraction)` while `d <= range_m`. Each step
+/// maps to `la = lat + d*cos(az)/111320`,
+/// `lo = lon + d*sin(az)/(111320 * max(0.05, cos(lat)))`, samples the elevation
+/// set at `zoom` (missing tiles and `|lat| > 85` skipped), and keeps the
+/// maximum `atan2(h - (observer_elev + eye_height_m), d)`. Output is in
+/// degrees; a ray with no valid sample keeps `-90` degrees. No Earth-curvature
+/// correction is applied, exactly as in the reference. Unlike the reference's
+/// UI clamps on `n`/`range`/`zoom`, explicit values are honoured (after
+/// validation) so library callers control their own limits.
+pub fn horizon_profile_opts(observer: geodesy.LatLon, tiles: ElevationSet, opts: HorizonOpts) -> HorizonProfile fails { Error } {
+    if std.f64.is_nan(observer.lat_deg) || std.f64.is_nan(observer.lon_deg) {
+        fail .InvalidObserver
+    }
+    if !std.f64.is_finite(observer.lat_deg) || !std.f64.is_finite(observer.lon_deg) {
+        fail .InvalidObserver
+    }
+    if observer.lat_deg < -90.0 || observer.lat_deg > 90.0 {
+        fail .InvalidObserver
+    }
+    if !std.f64.is_finite(opts.eye_height_m) || opts.eye_height_m < 0.0 {
+        fail .InvalidEyeHeight
+    }
+    if !std.f64.is_finite(opts.range_m) || opts.range_m <= 0.0 {
+        fail .InvalidRadius
+    }
+    if opts.azimuth_count == 0 {
+        fail .InvalidAzimuthCount
+    }
+    if opts.azimuth_count > MAX_AZIMUTHS {
+        fail .ProfileTooLarge
+    }
+    if !std.f64.is_finite(opts.start_floor_m) || opts.start_floor_m <= 0.0 {
+        fail .InvalidOptions
+    }
+    if !std.f64.is_finite(opts.step_fraction) || opts.step_fraction <= 0.0 {
+        fail .InvalidOptions
+    }
+    if tiles.tiles.len() == 0 {
+        fail .EmptyTileSet
+    }
+    let z = if opts.zoom > geodesy.MAX_ZOOM { geodesy.MAX_ZOOM } else { opts.zoom }
+    let lat = observer.lat_deg
+    let lon = observer.lon_deg
+    let observer_elev = tiles.sample(lat, lon, z) ?? 0.0
+    let eye_h = observer_elev + opts.eye_height_m
+    let cos_lat = std.f64.cos(lat * std.f64.PI / 180.0)
+    let cell_m = 156543.03392 * cos_lat / std.f64.exp2(z.to_f64())
+    let start_m = std.f64.max(opts.start_floor_m, cell_m * 3.0)
+    let lon_scale = std.f64.max(0.05, cos_lat)
+    let n = opts.azimuth_count
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let az = (i.to_f64() / n.to_f64()) * std.f64.PI * 2.0
+        let sin_a = std.f64.sin(az)
+        let cos_a = std.f64.cos(az)
+        let best: f64 = 0.0 - std.f64.PI / 2.0
+        let d: f64 = start_m
+        while d <= opts.range_m {
+            let la = lat + (d * cos_a) / geodesy.METRES_PER_DEGREE
+            let lo = lon + (d * sin_a) / (geodesy.METRES_PER_DEGREE * lon_scale)
+            let sample = tiles.sample(la, lo, z)
+            if sample is .Some(h) {
+                if std.f64.is_finite(h) {
+                    let ang = std.f64.atan2(h - eye_h, d)
+                    if ang > best {
+                        best = ang
+                    }
+                }
+            }
+            let step = std.f64.max(start_m, d * opts.step_fraction)
+            d += step
+        }
+        out.push(best * 180.0 / std.f64.PI)
+    }
+    HorizonProfile { elevations_deg: out }
+}
+
+/// A neutral 3D point in the local horizontal frame. Renderers (for example a
+/// micro3d adapter) map `(x, y, z)` into their scene; dem imports no renderer.
+@derive(Copy)
+pub struct V3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// Indexed triangle mesh: `verts` in local horizontal coordinates and `tris`
+/// as triples of vertex indices (counter-clockwise when viewed from above for
+/// the upward-facing curtain winding used by the reference).
+pub struct Mesh {
+    pub verts: Vec<V3>
+    pub tris: Vec<u32>
+}
+
+/// Build the horizon curtain mesh from a profile.
+///
+/// Mirrors `buildHorizonMesh`: for each profile index `i` in `0..=n`
+/// (`n = elevations_deg.len()`, with index `i % n` wrapping the closed ring),
+/// azimuth `a = (i % n) / n * 2*pi`, top height
+/// `h = max(-8, tan(min(elevation_rad, 35 deg)) * radius_m)`, horizontal
+/// position `x = sin(a) * radius_m`, `z = -cos(a) * radius_m` (azimuth 0 =
+/// north = -Z, azimuth 90 = east = +X), and two vertices: bottom
+/// `(x, -20, z)` and top `(x, h, z)`. Vertex order is bottom, top per ring,
+/// `2 * (n + 1)` vertices total; each ring `i < n` emits two triangles
+/// `(k, k+1, k+2)` and `(k+1, k+3, k+2)` with `k = 2i`, so `6 * n` indices and
+/// the seam ring duplicates ring 0 to close the strip. Fails `.EmptyProfile`,
+/// `.InvalidRadius`, `.InvalidProfile` for non-finite angles, and
+/// `.ProfileTooLarge` above the index ceiling.
+pub fn horizon_mesh(profile: HorizonProfile, radius_m: f64) -> Mesh fails { Error } {
+    let n = profile.elevations_deg.len()
+    if n == 0 {
+        fail .EmptyProfile
+    }
+    if !std.f64.is_finite(radius_m) || radius_m <= 0.0 {
+        fail .InvalidRadius
+    }
+    if n > 2_000_000 {
+        fail .ProfileTooLarge
+    }
+    for i in 0..n {
+        if !std.f64.is_finite(profile.elevations_deg[i]) {
+            fail .InvalidProfile
+        }
+    }
+    let segs = n + 1
+    let verts = Vec.with_capacity<V3>(segs * 2)
+    let tris = Vec.with_capacity<u32>(n * 6)
+    for i in 0..=n {
+        let idx = i % n
+        let a = (idx.to_f64() / n.to_f64()) * std.f64.PI * 2.0
+        let ang = profile.elevations_deg[idx] * std.f64.PI / 180.0
+        let capped = std.f64.min(ang, MESH_MAX_ANGLE_DEG * std.f64.PI / 180.0)
+        let h = std.f64.max(MESH_MIN_TOP_M, std.f64.tan(capped) * radius_m)
+        let x = std.f64.sin(a) * radius_m
+        let z = 0.0 - std.f64.cos(a) * radius_m
+        verts.push(V3 { x: x, y: MESH_BOTTOM_M, z: z })
+        verts.push(V3 { x: x, y: h, z: z })
+    }
+    for i in 0..n {
+        let k = (i * 2).to_u32()
+        tris.push(k)
+        tris.push(k + 1)
+        tris.push(k + 2)
+        tris.push(k + 1)
+        tris.push(k + 3)
+        tris.push(k + 2)
+    }
+    Mesh { verts: verts, tris: tris }
+}
