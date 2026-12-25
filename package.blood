@@ -2,7 +2,7 @@ Package {
     name: "dem"
     version: "0.1.0"
     deps: [
-        Dep { name: "geodesy", source: .Path { path: "../geodesy" } },
-        Dep { name: "png", source: .Path { path: "../png" } }
+        Dep { name: "geodesy" },
+        Dep { name: "png" }
     ]
 }
