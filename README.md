@@ -6,7 +6,7 @@ coverage selection, azimuth ray-marched horizon profiles, and
 profile-to-curtain mesh geometry — without any network, filesystem, tile
 cache, renderer, or service in the library.
 
-Status: **v0.1.0** (Blood 0.0.19). Pure library: no `needs { ... }` blocks, no
+Status: **v0.2.0 — grid conditioning (`src/clean.blood`): `neighbour_median` (8-neighbour median, NaN-safe), `count_spikes`, `clean_grid`/`clean_terrarium` (single-pixel spike rejection at `SPIKE_THRESHOLD_M` = 20 m + void (NaN) fill when ≥ `VOID_MIN_NEIGHBOURS` = 4 valid neighbours; simultaneous passes), `smooth_grid` (3x3 box, NaN-aware). v0.1.0** (Blood 0.0.19). Pure library: no `needs { ... }` blocks, no
 I/O, no network, no UI; depends only on `geodesy` (Web Mercator tile maths,
 `LatLon`, `TileCoord`) and `png` (PNG bytes → RGBA8 `Image`). Every fallible
 operation returns a typed `Error`; missing tiles and degenerate inputs never

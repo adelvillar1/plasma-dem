@@ -1,0 +1,113 @@
+/// Tests for dem grid conditioning (`clean.blood`): spike rejection, void
+/// fill, neighbour median, smooth, count_spikes, clean_terrarium.
+namespace dem
+
+priv fn c_nan() -> f32 {
+    let z = 0.0f32
+    z / z
+}
+
+priv fn c_isnan(v: f32) -> bool {
+    v != v
+}
+
+test "dem clean: spike rejection and count_spikes" {
+    // 5x5 flat 10 m with a single 130 m spike at the centre.
+    let g = Vec.with_capacity<f32>(25u64)
+    let i = 0u64
+    while i < 25u64 {
+        if i == 12u64 { g.push(130.0f32) } else { g.push(10.0f32) }
+        i += 1u64
+    }
+    assert count_spikes(g.view_of(), 5u64, 5u64, SPIKE_THRESHOLD_M) == 1u64
+    let c = clean_grid(g.view_of(), 5u64, 5u64, SPIKE_THRESHOLD_M, 1u64)
+    assert c.len() == 25u64
+    assert c[12u64] == 10.0f32
+    assert count_spikes(c.view_of(), 5u64, 5u64, SPIKE_THRESHOLD_M) == 0u64
+    // A gentle linear ramp has no spikes at the default threshold.
+    let r = Vec.with_capacity<f32>(9u64)
+    let j = 0u64
+    while j < 3u64 {
+        r.push(0.0f32)
+        r.push(4.0f32)
+        r.push(8.0f32)
+        j += 1u64
+    }
+    assert count_spikes(r.view_of(), 3u64, 3u64, SPIKE_THRESHOLD_M) == 0u64
+    // Edge pixel spike is still caught (corner uses 3 neighbours).
+    let g2 = Vec.with_capacity<f32>(9u64)
+    let k = 0u64
+    while k < 9u64 {
+        if k == 0u64 { g2.push(80.0f32) } else { g2.push(5.0f32) }
+        k += 1u64
+    }
+    assert count_spikes(g2.view_of(), 3u64, 3u64, SPIKE_THRESHOLD_M) == 1u64
+    let c2 = clean_grid(g2.view_of(), 3u64, 3u64, SPIKE_THRESHOLD_M, 1u64)
+    assert c2[0u64] == 5.0f32
+}
+
+test "dem clean: void (NaN) fill rules and neighbour median" {
+    let g = Vec.with_capacity<f32>(25u64)
+    let i = 0u64
+    while i < 25u64 {
+        if i == 12u64 { g.push(c_nan()) } else { g.push(7.0f32) }
+        i += 1u64
+    }
+    assert neighbour_median(g.view_of(), 5u64, 5u64, 2u64, 2u64) == .Some(7.0f32)
+    let c = clean_grid(g.view_of(), 5u64, 5u64, SPIKE_THRESHOLD_M, 1u64)
+    assert !c_isnan(c[12u64]) && c[12u64] == 7.0f32
+    // Void with fewer than 4 valid neighbours stays void.
+    let v = Vec.with_capacity<f32>(9u64)
+    let j = 0u64
+    while j < 9u64 { v.push(c_nan()); j += 1u64 }
+    v[0u64] = 1.0f32
+    v[1u64] = 2.0f32
+    let c2 = clean_grid(v.view_of(), 3u64, 3u64, SPIKE_THRESHOLD_M, 1u64)
+    assert c_isnan(c2[4u64]) // centre (1,1): 2 valid neighbours < 4
+    // Median of an even neighbour set averages the middle pair.
+    let e = Vec.with_capacity<f32>(9u64)
+    let k = 0u64
+    while k < 9u64 { e.push(c_nan()); k += 1u64 }
+    e[0u64] = 10.0f32
+    e[1u64] = 20.0f32
+    e[2u64] = 30.0f32
+    e[5u64] = 40.0f32
+    // centre (1,1) neighbours: 10,20,30,40 -> median 25.0, count 4 -> filled.
+    assert neighbour_median(e.view_of(), 3u64, 3u64, 1u64, 1u64) == .Some(25.0f32)
+    let c3 = clean_grid(e.view_of(), 3u64, 3u64, SPIKE_THRESHOLD_M, 1u64)
+    assert c3[4u64] == 25.0f32
+}
+
+test "dem clean: clean_terrarium, smooth_grid and edge cases" {
+    let h = Vec.with_capacity<f32>(9u64)
+    let i = 0u64
+    while i < 9u64 {
+        if i == 4u64 { h.push(95.0f32) } else { h.push(3.0f32) }
+        i += 1u64
+    }
+    let tile = TerrariumTile { w: 3u64, h: 3u64, heights: h }
+    let cleaned = clean_terrarium(tile, SPIKE_THRESHOLD_M, 2u64)
+    assert cleaned.w == 3u64 && cleaned.h == 3u64 && cleaned.heights.len() == 9u64
+    assert cleaned.heights[4u64] == 3.0f32
+
+    // Smooth: 3x3 with centre 12, rest 4 -> centre becomes 44/9.
+    let s = Vec.with_capacity<f32>(9u64)
+    let j = 0u64
+    while j < 9u64 {
+        if j == 4u64 { s.push(12.0f32) } else { s.push(4.0f32) }
+        j += 1u64
+    }
+    let sm = smooth_grid(s.view_of(), 3u64, 3u64, 1u64)
+    if std.f64.abs(sm[4u64].to_f64() - 44.0 / 9.0) > 1.0e-4 { assert false }
+    // Corner average: (4+4+12+4)/4 = 6.
+    if std.f64.abs(sm[0u64].to_f64() - 6.0) > 1.0e-4 { assert false }
+    // All-void grid stays void; zero-sized grids return empty.
+    let allv = Vec.with_capacity<f32>(4u64)
+    let k = 0u64
+    while k < 4u64 { allv.push(c_nan()); k += 1u64 }
+    let smv = smooth_grid(allv.view_of(), 2u64, 2u64, 1u64)
+    assert c_isnan(smv[0u64])
+    assert clean_grid(allv.view_of(), 0u64, 5u64, SPIKE_THRESHOLD_M, 1u64).len() == 0u64
+    assert smooth_grid(allv.view_of(), 5u64, 0u64, 1u64).len() == 0u64
+    assert neighbour_median(allv.view_of(), 0u64, 0u64, 0u64, 0u64).is_none()
+}

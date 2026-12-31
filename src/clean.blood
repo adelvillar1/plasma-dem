@@ -1,0 +1,234 @@
+/// DEM grid conditioning (Wave 17 P3): single-pixel spike rejection and void
+/// fill before smoothing. Terrarium tiles occasionally carry one-pixel
+/// outliers (a 100 m spike in a flat tile) and nodata voids (NaN heights).
+/// All functions are pure and total: 8-neighbour median filters, simultaneous
+/// per-pass updates, NaN-safe, `.None` rather than traps for degenerate grids.
+namespace dem
+
+/// Default spike threshold (m): a pixel further than this from its 8-neighbour
+/// median is replaced by that median.
+pub const SPIKE_THRESHOLD_M: f32 = 20.0
+/// Minimum valid neighbours needed to fill a void (NaN) pixel.
+pub const VOID_MIN_NEIGHBOURS: u64 = 4
+
+priv fn is_void(v: f32) -> bool {
+    v != v
+}
+
+priv fn f32_abs(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn sort_f32(mut v: Vec<f32>) -> Vec<f32> {
+    let n = v.len()
+    let a = 0u64
+    while a < n {
+        let mut_min = a
+        let b = a + 1u64
+        while b < n {
+            if v[b] < v[mut_min] { mut_min = b }
+            b += 1u64
+        }
+        if mut_min != a {
+            let tmp = v[a]
+            v[a] = v[mut_min]
+            v[mut_min] = tmp
+        }
+        a += 1u64
+    }
+    v.clone()
+}
+
+/// Median of the valid 8-neighbours of (x, y) in a row-major `w`×`h` grid.
+/// `data` shorter than `w*h` is treated as void. `.None` when no valid
+/// neighbour exists.
+pub fn neighbour_median(data: [f32], w: u64, h: u64, x: u64, y: u64) -> Option<f32> {
+    if w == 0u64 || h == 0u64 || x >= w || y >= h { return .None }
+    let vals = Vec.with_capacity<f32>(8u64)
+    let dy = 0u64
+    while dy < 3u64 {
+        if !(dy == 0u64 && y == 0u64) && !(dy == 2u64 && y + 1u64 >= h) {
+            let yy = if dy == 0u64 { y - 1u64 } else if dy == 2u64 { y + 1u64 } else { y }
+            let dx = 0u64
+            while dx < 3u64 {
+                if !(dx == 1u64 && dy == 1u64) && !(dx == 0u64 && x == 0u64) && !(dx == 2u64 && x + 1u64 >= w) {
+                    let xx = if dx == 0u64 { x - 1u64 } else if dx == 2u64 { x + 1u64 } else { x }
+                    let idx = yy * w + xx
+                    if idx < data.len() {
+                        let v = data[idx]
+                        if !is_void(v) { vals.push(v) }
+                    }
+                }
+                dx += 1u64
+            }
+        }
+        dy += 1u64
+    }
+    let n = vals.len()
+    if n == 0u64 { return .None }
+    let sorted = sort_f32(mut vals)
+    if n % 2u64 == 1u64 {
+        return .Some(sorted[n / 2u64])
+    }
+    .Some((sorted[n / 2u64 - 1u64] + sorted[n / 2u64]) * 0.5)
+}
+
+/// Count pixels whose height differs from the 8-neighbour median by more than
+/// `threshold_m` (voids are not counted as spikes). Useful for status lines
+/// and tests.
+pub fn count_spikes(data: [f32], w: u64, h: u64, threshold_m: f32) -> u64 {
+    if w == 0u64 || h == 0u64 { return 0u64 }
+    let mut_c = 0u64
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let idx = y * w + x
+            if idx < data.len() {
+                let v = data[idx]
+                if !is_void(v) {
+                    if neighbour_median(data, w, h, x, y) is .Some(md) {
+                        if f32_abs(v - md) > threshold_m { mut_c += 1u64 }
+                    }
+                }
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    mut_c
+}
+
+/// Condition a grid: each pass, void (NaN) pixels become the median of their
+/// valid neighbours when at least `VOID_MIN_NEIGHBOURS` exist, and non-void
+/// pixels further than `threshold_m` from their 8-neighbour median become
+/// that median. Passes are simultaneous (reads the previous pass's grid).
+/// Grids shorter than `w*h` are padded with voids. Returns a new Vec of
+/// exactly `w*h` values (empty for a zero-sized grid).
+pub fn clean_grid(data: [f32], w: u64, h: u64, threshold_m: f32, passes: u64) -> Vec<f32> {
+    if w == 0u64 || h == 0u64 { return Vec.new<f32>() }
+    let n = w * h
+    let cur = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        if i < data.len() { cur.push(data[i]) } else { cur.push(f32_nan()) }
+        i += 1u64
+    }
+    let p = 0u64
+    while p < passes {
+        let next = cur.clone()
+        let y = 0u64
+        while y < h {
+            let x = 0u64
+            while x < w {
+                let idx = y * w + x
+                let v = cur[idx]
+                if neighbour_median(cur.view_of(), w, h, x, y) is .Some(md) {
+                    if is_void(v) {
+                        // Only fill when enough valid neighbours exist.
+                        let cnt = valid_neighbour_count(cur.view_of(), w, h, x, y)
+                        if cnt >= VOID_MIN_NEIGHBOURS { next[idx] = md }
+                    } else if f32_abs(v - md) > threshold_m {
+                        next[idx] = md
+                    }
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        // Swap: cur takes next's values.
+        let k = 0u64
+        while k < n { cur[k] = next[k]; k += 1u64 }
+        p += 1u64
+    }
+    cur
+}
+
+priv fn valid_neighbour_count(data: [f32], w: u64, h: u64, x: u64, y: u64) -> u64 {
+    let mut_c = 0u64
+    let dy = 0u64
+    while dy < 3u64 {
+        if !(dy == 0u64 && y == 0u64) && !(dy == 2u64 && y + 1u64 >= h) {
+            let yy = if dy == 0u64 { y - 1u64 } else if dy == 2u64 { y + 1u64 } else { y }
+            let dx = 0u64
+            while dx < 3u64 {
+                if !(dx == 1u64 && dy == 1u64) && !(dx == 0u64 && x == 0u64) && !(dx == 2u64 && x + 1u64 >= w) {
+                    let xx = if dx == 0u64 { x - 1u64 } else if dx == 2u64 { x + 1u64 } else { x }
+                    let idx = yy * w + xx
+                    if idx < data.len() && !is_void(data[idx]) { mut_c += 1u64 }
+                }
+                dx += 1u64
+            }
+        }
+        dy += 1u64
+    }
+    mut_c
+}
+
+/// f32 quiet NaN without depending on platform float intrinsics.
+priv fn f32_nan() -> f32 {
+    let z = 0.0f32
+    z / z
+}
+
+/// Condition a decoded `TerrariumTile` in place-equivalent form: returns a new
+/// tile with `clean_grid(heights, w, h, threshold_m, passes)`.
+pub fn clean_terrarium(t: TerrariumTile, threshold_m: f32, passes: u64) -> TerrariumTile {
+    let cleaned = clean_grid(t.heights.view_of(), t.w, t.h, threshold_m, passes)
+    TerrariumTile { w: t.w, h: t.h, heights: cleaned }
+}
+
+/// 3x3 box smooth (passes) ignoring void neighbours; a pixel with no valid
+/// neighbours stays void. The centre pixel is included in the average.
+pub fn smooth_grid(data: [f32], w: u64, h: u64, passes: u64) -> Vec<f32> {
+    if w == 0u64 || h == 0u64 { return Vec.new<f32>() }
+    let n = w * h
+    let cur = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        if i < data.len() { cur.push(data[i]) } else { cur.push(f32_nan()) }
+        i += 1u64
+    }
+    let p = 0u64
+    while p < passes {
+        let next = cur.clone()
+        let y = 0u64
+        while y < h {
+            let x = 0u64
+            while x < w {
+                let mut_sum = 0.0f32
+                let mut_cnt = 0u64
+                let dy = 0u64
+                while dy < 3u64 {
+                    if !(dy == 0u64 && y == 0u64) && !(dy == 2u64 && y + 1u64 >= h) {
+                        let yy = if dy == 0u64 { y - 1u64 } else if dy == 2u64 { y + 1u64 } else { y }
+                        let dx = 0u64
+                        while dx < 3u64 {
+                            if !(dx == 0u64 && x == 0u64) && !(dx == 2u64 && x + 1u64 >= w) {
+                                let xx = if dx == 0u64 { x - 1u64 } else if dx == 2u64 { x + 1u64 } else { x }
+                                let idx = yy * w + xx
+                                if idx < cur.len() {
+                                    let v = cur[idx]
+                                    if !is_void(v) {
+                                        mut_sum += v
+                                        mut_cnt += 1u64
+                                    }
+                                }
+                            }
+                            dx += 1u64
+                        }
+                    }
+                    dy += 1u64
+                }
+                let idx = y * w + x
+                if mut_cnt == 0u64 { next[idx] = f32_nan() } else { next[idx] = mut_sum / mut_cnt.to_f32() }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        let k = 0u64
+        while k < n { cur[k] = next[k]; k += 1u64 }
+        p += 1u64
+    }
+    cur
+}
